@@ -1,0 +1,151 @@
+name: "🛡️ Captain America Portfolio - Deploy & Destroy"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "เลือก Action ที่ต้องการ"
+        required: true
+        type: choice
+        options:
+          - "deploy"
+          - "destroy"
+
+env:
+  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+  AWS_REGION: "us-east-1"
+  TF_DIR: "./terraform"
+  WEB_DIR: "./web"
+
+permissions:
+  contents: write
+
+jobs:
+  # ===================================================
+  # Job: Deploy Infrastructure & Web Content
+  # ===================================================
+  deploy:
+    name: "🚀 Deploy Infrastructure & Web"
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'deploy' }}
+
+    steps:
+      - name: "📥 Checkout Repository"
+        uses: actions/checkout@v4
+
+      - name: "🔧 Setup Terraform"
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+          terraform_wrapper: false
+
+      # Restore Terraform state from cache (zero cloud cost)
+      - name: "💾 Restore Terraform State Cache"
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.TF_DIR }}/.terraform
+            ${{ env.TF_DIR }}/terraform.tfstate
+            ${{ env.TF_DIR }}/terraform.tfstate.backup
+            ${{ env.TF_DIR }}/.terraform.lock.hcl
+          key: terraform-state-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            terraform-state-${{ github.ref }}-
+            terraform-state-
+
+      - name: "⚙️ Terraform Init"
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init
+
+      - name: "📋 Terraform Plan"
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform plan -out=tfplan
+
+      - name: "🏗️ Terraform Apply"
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -auto-approve tfplan
+
+      - name: "📤 Get S3 Bucket Name"
+        id: tf-output
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          echo "bucket_name=$(terraform output -raw s3_bucket_name)" >> $GITHUB_OUTPUT
+          echo "cloudfront_id=$(terraform output -raw cloudfront_distribution_id)" >> $GITHUB_OUTPUT
+          echo "website_url=$(terraform output -raw website_url)" >> $GITHUB_OUTPUT
+
+      - name: "🌐 Sync Web Content to S3"
+        run: |
+          aws s3 sync ${{ env.WEB_DIR }} s3://${{ steps.tf-output.outputs.bucket_name }} \
+            --delete \
+            --cache-control "public, max-age=86400" \
+            --exclude "assets/download-images.sh"
+
+      - name: "🔄 Invalidate CloudFront Cache"
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ steps.tf-output.outputs.cloudfront_id }} \
+            --paths "/*"
+
+      - name: "✅ Deployment Summary"
+        run: |
+          echo "## 🛡️ Deployment Successful! 🎉" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Resource | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| 🌐 Website URL | ${{ steps.tf-output.outputs.website_url }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🪣 S3 Bucket | ${{ steps.tf-output.outputs.bucket_name }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 📡 CloudFront ID | ${{ steps.tf-output.outputs.cloudfront_id }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> กรุณารอ 5-10 นาทีให้ CloudFront propagate ก่อนเข้าชมเว็บไซต์" >> $GITHUB_STEP_SUMMARY
+
+  # ===================================================
+  # Job: Destroy All Infrastructure
+  # ===================================================
+  destroy:
+    name: "💥 Destroy Infrastructure"
+    runs-on: ubuntu-latest
+    if: ${{ github.event.inputs.action == 'destroy' }}
+
+    steps:
+      - name: "📥 Checkout Repository"
+        uses: actions/checkout@v4
+
+      - name: "🔧 Setup Terraform"
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+          terraform_wrapper: false
+
+      # Restore Terraform state from cache
+      - name: "💾 Restore Terraform State Cache"
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.TF_DIR }}/.terraform
+            ${{ env.TF_DIR }}/terraform.tfstate
+            ${{ env.TF_DIR }}/terraform.tfstate.backup
+            ${{ env.TF_DIR }}/.terraform.lock.hcl
+          key: terraform-state-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            terraform-state-${{ github.ref }}-
+            terraform-state-
+
+      - name: "⚙️ Terraform Init"
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init
+
+      - name: "💥 Terraform Destroy"
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform destroy -auto-approve
+
+      - name: "✅ Destruction Summary"
+        run: |
+          echo "## 💥 Infrastructure Destroyed! ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "ทรัพยากร AWS ทั้งหมดถูกลบเรียบร้อยแล้ว:" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ S3 Bucket (ลบแล้ว)" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ CloudFront Distribution (ลบแล้ว)" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ OAC Policy (ลบแล้ว)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> ไม่มีค่าใช้จ่ายเพิ่มเติมอีกต่อไป 💰" >> $GITHUB_STEP_SUMMARY
